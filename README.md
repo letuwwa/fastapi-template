@@ -90,10 +90,13 @@ Run migrations:
 uv run alembic upgrade head
 ```
 
-The username constraint migration rejects existing usernames containing `@`.
-Review and rename those accounts before upgrading; the migration does not
-silently change user identities. Back up any database that contains valuable data
-before migrations. Downgrading to `base` removes all application tables and the
+The single base migration includes the username constraint (usernames cannot
+contain `@`) and the token blocklist expiry index. Databases already at the old
+head `7c91e2b4a6d8` have the same schema and can be restamped with
+`uv run alembic stamp --purge 8489b5758f6b`. Databases at an intermediate revision
+must first apply the remaining migrations from the previous Git revision before
+being restamped. Back up any database that contains valuable data before
+migrations. Downgrading to `base` removes all application tables and the
 `user_role` enum; do not run it against a database you want to preserve.
 
 Create a migration after model changes:

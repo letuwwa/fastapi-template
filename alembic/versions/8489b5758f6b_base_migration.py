@@ -46,6 +46,7 @@ def upgrade() -> None:
             server_default=sa.text("now()"),
             nullable=False,
         ),
+        sa.CheckConstraint("username NOT LIKE '%@%'", name="ck_users_username_no_at"),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("email"),
         sa.UniqueConstraint("username"),
@@ -73,6 +74,9 @@ def upgrade() -> None:
     )
     with op.batch_alter_table("token_blocklist", schema=None) as batch_op:
         batch_op.create_index(
+            batch_op.f("ix_token_blocklist_expires_at"), ["expires_at"], unique=False
+        )
+        batch_op.create_index(
             batch_op.f("ix_token_blocklist_jti"), ["jti"], unique=True
         )
         batch_op.create_index(
@@ -87,6 +91,7 @@ def downgrade() -> None:
     with op.batch_alter_table("token_blocklist", schema=None) as batch_op:
         batch_op.drop_index(batch_op.f("ix_token_blocklist_user_id"))
         batch_op.drop_index(batch_op.f("ix_token_blocklist_jti"))
+        batch_op.drop_index(batch_op.f("ix_token_blocklist_expires_at"))
 
     op.drop_table("token_blocklist")
 
