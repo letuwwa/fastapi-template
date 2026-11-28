@@ -1,1 +1,10 @@
-Generic single-database configuration.
+Alembic manages the PostgreSQL schema for this project. It uses the same
+POSTGRES_* environment settings as the API. Run commands from the repository
+root with the application settings loaded, including for offline SQL.
+
+Apply migrations: uv run alembic upgrade head
+Preview upgrade SQL: uv run alembic upgrade head --sql
+Compare a migrated database with the models: uv run alembic check
+
+See the Database section in ../README.md for setup, migration authoring, and
+instructions for databases created with the old migration chain.

@@ -19,16 +19,16 @@ Docker, and role-based admin protection.
 
 ## Requirements
 
-- Python 3.14+
-- uv
-- PostgreSQL for local development, or Docker Compose for the full stack
+- Local API: uv and Python 3.14 or later. Use native PostgreSQL or the Compose
+  PostgreSQL service.
+- Full stack in containers: Docker with Compose.
 
 ## Local Setup
 
 Install dependencies:
 
 ```bash
-uv sync
+uv sync --locked
 ```
 
 Copy the example configuration and replace the blank JWT secret:
@@ -38,35 +38,16 @@ cp .env.example .env
 openssl rand -hex 32
 ```
 
-The resulting `.env` should contain:
-
-```env
-APP_NAME=fastapi-template
-ENVIRONMENT=development
-BACKEND_PORT=8000
-ALLOWED_ORIGINS=["http://localhost:3000","http://localhost:8000","http://127.0.0.1:3000","http://127.0.0.1:8000"]
-
-POSTGRES_HOST=localhost
-POSTGRES_PORT=5432
-POSTGRES_USER=postgres
-POSTGRES_PASSWORD=postgres
-POSTGRES_DB=fastapi_template
-
-JWT_SECRET_KEY=<paste-the-generated-secret>
-JWT_ALGORITHM=HS256
-ACCESS_TOKEN_EXPIRE_MINUTES=30
-REFRESH_TOKEN_EXPIRE_DAYS=30
-```
-
-`JWT_SECRET_KEY` is required for secure token signing. Use a long random value
-for local development and a separate secret in every deployed environment.
+Paste the generated value into `JWT_SECRET_KEY` in `.env`. See
+[`.env.example`](.env.example) for all settings and local defaults. The
+example generates a 64-character hexadecimal value, which works with all
+three supported signing algorithms.
 Access-token lifetime must not exceed refresh-token lifetime.
 Token lifetimes must also fit within Python's supported datetime range; invalid
 values are rejected at startup.
 Supported signing algorithms are `HS256` (default), `HS384`, and `HS512`.
 Keys must contain at least 32 characters and at least 32, 48, or 64 UTF-8 bytes,
-respectively; blank keys are rejected. Asymmetric algorithms require a separate
-public/private-key configuration and are not supported by this template.
+respectively. Use a separate signing secret in each deployed environment.
 
 `ALLOWED_ORIGINS` is a JSON list of explicit origins. Wildcard `*` is rejected
 because CORS credentials are enabled. `BACKEND_PORT` only controls the published
@@ -90,14 +71,20 @@ Run migrations:
 uv run alembic upgrade head
 ```
 
-The single base migration includes the username constraint (usernames cannot
-contain `@`) and the token blocklist expiry index. Databases already at the old
-head `7c91e2b4a6d8` have the same schema and can be restamped with
-`uv run alembic stamp --purge 8489b5758f6b`. Databases at an intermediate revision
-must first apply the remaining migrations from the previous Git revision before
-being restamped. Back up any database that contains valuable data before
-migrations. Downgrading to `base` removes all application tables and the
-`user_role` enum; do not run it against a database you want to preserve.
+The base migration includes the username constraint and the token blocklist
+expiry index. For databases created before the migration squash, back up the
+database and use the following upgrade path:
+
+1. If the database already uses the old head `7c91e2b4a6d8`, its schema matches
+   the new base. Otherwise, use a checkout from before the squash to upgrade
+   to the old head first. This includes databases that applied the original
+   `8489b5758f6b` before the constraint and index were folded into it.
+   Rename any existing usernames containing `@` before applying the old
+   username constraint migration.
+2. From the current checkout, run `uv run alembic stamp --purge 8489b5758f6b`
+   to record the new base revision.
+
+Downgrading to `base` drops the application tables and the `user_role` enum.
 
 Create a migration after model changes:
 
@@ -121,7 +108,9 @@ localhost port without changing the container port:
 POSTGRES_PORT=5434
 ```
 
-The backend always uses PostgreSQL's internal Compose port `5432`.
+For a locally running API, set `POSTGRES_HOST=localhost` and use the published
+`POSTGRES_PORT`. Once PostgreSQL is healthy, run `uv run alembic upgrade head`
+before starting the API.
 
 ## Run Locally
 
@@ -134,7 +123,7 @@ uv run fastapi dev app/main.py
 The API runs at `http://localhost:8000`. Interactive docs are available at
 `http://localhost:8000/docs`.
 
-Check the health endpoint:
+Check that the API process responds:
 
 ```bash
 curl http://localhost:8000/
@@ -142,7 +131,8 @@ curl http://localhost:8000/
 
 ## Docker
 
-Build and run the API with PostgreSQL:
+Copy `.env.example` to `.env` and set `JWT_SECRET_KEY` as described in
+[Local Setup](#local-setup). Build and run the API with PostgreSQL:
 
 ```bash
 docker compose up --build
@@ -155,16 +145,8 @@ The backend waits for PostgreSQL to become healthy, runs Alembic migrations,
 then starts FastAPI on `http://localhost:8000`.
 
 Docker Compose starts a non-root `backend` service and a PostgreSQL 18 service.
-Both published ports bind only to `127.0.0.1`. The backend connects through the
-internal Compose hostname:
-
-```env
-POSTGRES_HOST=postgres
-POSTGRES_PORT=5432
-POSTGRES_USER=postgres
-POSTGRES_PASSWORD=postgres
-POSTGRES_DB=fastapi_template
-```
+Both published ports bind to `127.0.0.1`. The backend connects to
+`postgres:5432` inside Compose.
 
 PostgreSQL is exposed to localhost on `POSTGRES_PORT`, defaulting to `5432`.
 The API is exposed on `BACKEND_PORT`, defaulting to `8000`.
@@ -256,9 +238,8 @@ Malformed, expired, or revoked tokens return `401` with a Bearer challenge.
 An unrecognized stored password hash also rejects login with `401` and emits a
 warning without including the hash or password; the account's stored data must
 be repaired separately.
-Session expiry must cover token expiry so expired-blocklist cleanup cannot
-restore access to a still-valid token. Cleanup runs on refresh/logout; expired
-rows can remain during idle periods.
+Refresh and logout remove expired blocklist entries. Expired rows can remain
+during idle periods.
 
 ## API Routes
 
@@ -280,7 +261,7 @@ users and token blocklist tables; it does not seed an admin user.
 
 ```text
 email       Max 255 characters
-username    1-100 ASCII letters, digits, underscores, or hyphens
+username    1-100 ASCII letters, digits, underscores, or hyphens after trimming
 password    8-128 characters
 first_name  1-30 characters after trimming surrounding whitespace
 last_name   1-30 characters after trimming surrounding whitespace
@@ -325,22 +306,22 @@ TEST_POSTGRES_URL='postgresql+psycopg2://user:password@localhost:5432/test_db' \
 
 These explicitly invoked checks create a unique schema per test and remove it
 afterward. They verify upgrade/downgrade/upgrade, model-to-migration alignment,
-and simultaneous registration and refresh requests. The repository has no
-dedicated static type checker or packaging build configured.
+and simultaneous registration and refresh requests.
 
 To run all tests together and include migration files in coverage:
 
 ```bash
 TEST_POSTGRES_URL='postgresql+psycopg2://user:password@localhost:5432/test_db' \
-  uv run pytest tests/test_*.py tests/postgres_checks.py \
+  uv run --locked pytest tests/test_*.py tests/postgres_checks.py \
   --cov=app --cov=./alembic -W error
 ```
 
 Use the filesystem path `./alembic` for coverage to avoid selecting the installed
 Alembic library. The default suite also checks offline migration SQL generation.
 
-GitHub Actions runs both suites with coverage on pull requests and pushes to
-`main`. The workflow starts its own PostgreSQL 18 test database.
+[GitHub Actions](.github/workflows/tests.yml) runs that command on pull
+requests and pushes to `main`, using a PostgreSQL 18 service. Ruff checks
+are run separately with the commands above.
 
 Update and inspect dependencies:
 
@@ -355,10 +336,9 @@ the full lockfile. To check the existing lockfile without upgrading, run
 
 ## Deployment Boundaries
 
-This is a starter, not a complete production security configuration. Before
-public exposure, configure HTTPS, trusted proxy handling, request/body limits,
-and rate limits for registration, login, and refresh at your gateway or shared
-application infrastructure. Unknown-user login attempts still verify a dummy
+Before public exposure, configure HTTPS, trusted proxy handling, request/body
+limits, and rate limits for registration, login, and refresh at your gateway or
+shared application infrastructure. Unknown-user login attempts verify a dummy
 password hash, but that does not prevent brute force or resource exhaustion.
 Registration intentionally reports duplicate identifiers with `409`.
 
@@ -385,6 +365,7 @@ alembic/versions/                 Alembic migrations
 docker-compose.yml                Backend and PostgreSQL services
 Dockerfile                        Backend image
 docker/entrypoint.sh              Migrations and container process startup
-tests/                             Authentication and settings regression tests
-tests/postgres_checks.py           Explicit PostgreSQL migration and race checks
+tests/                            API, security, settings, and database tests
+tests/postgres_checks.py          Explicit PostgreSQL migration and concurrency checks
+.github/workflows/tests.yml       CI for the default and PostgreSQL test suites
 ```
