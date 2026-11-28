@@ -339,6 +339,9 @@ TEST_POSTGRES_URL='postgresql+psycopg2://user:password@localhost:5432/test_db' \
 Use the filesystem path `./alembic` for coverage to avoid selecting the installed
 Alembic library. The default suite also checks offline migration SQL generation.
 
+GitHub Actions runs both suites with coverage on pull requests and pushes to
+`main`. The workflow starts its own PostgreSQL 18 test database.
+
 Update and inspect dependencies:
 
 ```bash
