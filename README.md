@@ -248,6 +248,7 @@ GET   /                            Health-style root response
 POST  /api/v1/users                Create a regular user and return token pair
 GET   /api/v1/users/me             Return the current user
 PATCH /api/v1/users/me             Update the current user's profile
+DELETE /api/v1/users/me            Permanently delete the current account
 POST  /api/v1/auth/login           Return the user and token pair
 POST  /api/v1/auth/token           Return an OAuth2-compatible token pair
 POST  /api/v1/auth/refresh         Rotate a refresh token and return a new token pair
@@ -279,6 +280,22 @@ Email is normalized to lowercase and surrounding whitespace is trimmed. A
 conflicting email or username returns `409` without applying any changes.
 The response contains the updated user without password fields. Existing tokens
 continue to work; subsequent logins use the updated email or username.
+
+Delete your account with an access token:
+
+```bash
+curl -X DELETE http://localhost:8000/api/v1/users/me \
+  -H "Authorization: Bearer <access-token>"
+```
+
+`DELETE /api/v1/users/me` permanently removes the authenticated user's account
+and its token blocklist entries in one transaction, returning `204 No Content`
+with an empty body. All sessions for that account immediately fail subsequent
+authentication because the user no longer exists. Other accounts are unaffected.
+Missing, invalid, expired, revoked, refresh, or inactive-account tokens return
+`401`. Repeating deletion with the old token also returns `401`.
+The deleted email and username can be registered again as a new account;
+previous tokens cannot authenticate that account. There is no account recovery.
 
 ## User Validation
 
@@ -316,7 +333,8 @@ uv run pytest --cov
 
 The default suite uses an isolated in-memory SQLite database and test settings;
 it does not connect to the configured application database. HTTP tests cover
-registration, profile updates and validation, removed routes, login, authorization,
+registration, profile updates and validation, account deletion and session invalidation,
+removed routes, login, authorization,
 refresh/logout, malformed JWTs, and CORS.
 `httpx2` is a development dependency used by Starlette's test client.
 

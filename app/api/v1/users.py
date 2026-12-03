@@ -1,5 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import or_, select
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from sqlalchemy import delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -13,7 +13,7 @@ from app.api.v1.schemas import (
 from app.api.v1.utils import create_token_pair
 from app.core.security import get_current_user, hash_password
 from app.db.deps import get_db
-from app.db.models import User, UserRole
+from app.db.models import TokenBlocklist, User, UserRole
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -108,3 +108,16 @@ def update_current_user(
         ) from exc
     db.refresh(current_user)
     return current_user
+
+
+@router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
+def delete_current_user(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    db.execute(
+        delete(TokenBlocklist).where(TokenBlocklist.user_id == str(current_user.id))
+    )
+    db.delete(current_user)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -176,9 +176,12 @@ def test_profile_update_accepts_unchanged_and_empty_payloads(
         assert response.json() == original
 
 
-@pytest.mark.parametrize("credential", ["missing", "refresh", "revoked", "inactive"])
-def test_profile_update_requires_active_access_token(
-    client: TestClient, db: Session, credential: str
+@pytest.mark.parametrize("method", ["PATCH", "DELETE"])
+@pytest.mark.parametrize(
+    "credential", ["missing", "invalid", "refresh", "revoked", "inactive"]
+)
+def test_profile_changes_require_active_access_token(
+    client: TestClient, db: Session, credential: str, method: str
 ) -> None:
     from sqlalchemy import select
 
@@ -189,17 +192,23 @@ def test_profile_update_requires_active_access_token(
         "refresh_token" if credential == "refresh" else "access_token"
     ]
     headers = {} if credential == "missing" else {"Authorization": f"Bearer {token}"}
+    if credential == "invalid":
+        headers = {"Authorization": "Bearer not-a-jwt"}
     if credential == "revoked":
         client.post("/api/v1/auth/logout", headers=headers)
     if credential == "inactive":
         user = db.scalar(select(User))
         user.is_active = False
         db.commit()
-    response = client.patch(
-        "/api/v1/users/me", headers=headers, json={"first_name": "Changed"}
+    response = client.request(
+        method,
+        "/api/v1/users/me",
+        headers=headers,
+        **({"json": {"first_name": "Changed"}} if method == "PATCH" else {}),
     )
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
+    assert db.scalar(select(User)).first_name == REGISTER_PAYLOAD["first_name"]
 
 
 def test_old_routes_are_removed(client: TestClient) -> None:
@@ -211,7 +220,7 @@ def test_old_routes_are_removed(client: TestClient) -> None:
         assert client.request(method, f"/api/v1{path}").status_code == 404
     paths = client.get("/openapi.json").json()["paths"]
     assert "/api/v1/users" in paths
-    assert set(paths["/api/v1/users/me"]) == {"get", "patch"}
+    assert set(paths["/api/v1/users/me"]) == {"get", "patch", "delete"}
     assert not any(
         path in paths
         for path in (
@@ -242,3 +251,108 @@ def test_update_uniqueness_race_rolls_back(db: Session, monkeypatch) -> None:
     assert error.value.status_code == 409
     db.refresh(user)
     assert user.first_name == original_name
+
+
+def test_account_deletion_removes_account_and_invalidates_all_sessions(
+    client: TestClient,
+    db: Session,
+) -> None:
+    from uuid import UUID
+
+    from sqlalchemy import select
+
+    from app.db.models import TokenBlocklist, User
+
+    body = client.post("/api/v1/users", json=REGISTER_PAYLOAD).json()
+    original = body["user"]
+    first = body["tokens"]
+    second = client.post(
+        "/api/v1/auth/token",
+        data={
+            "username": REGISTER_PAYLOAD["username"],
+            "password": REGISTER_PAYLOAD["password"],
+        },
+    ).json()
+    third = client.post(
+        "/api/v1/auth/token",
+        data={
+            "username": REGISTER_PAYLOAD["username"],
+            "password": REGISTER_PAYLOAD["password"],
+        },
+    ).json()
+    # Keep a revoked session for each account to verify cleanup is scoped.
+    client.post(
+        "/api/v1/auth/logout",
+        headers={"Authorization": f"Bearer {first['access_token']}"},
+    )
+    other, other_headers = authorized_user(
+        client, email="other@example.com", username="other_user"
+    )
+    client.post("/api/v1/auth/logout", headers=other_headers)
+    other_tokens = client.post(
+        "/api/v1/auth/token",
+        data={
+            "username": "other_user",
+            "password": REGISTER_PAYLOAD["password"],
+        },
+    ).json()
+    assert (
+        db.scalar(
+            select(TokenBlocklist.id).where(TokenBlocklist.user_id == original["id"])
+        )
+        is not None
+    )
+
+    headers = {"Authorization": f"Bearer {second['access_token']}"}
+    response = client.delete("/api/v1/users/me", headers=headers)
+    assert response.status_code == 204
+    assert response.content == b""
+    assert db.get(User, UUID(original["id"])) is None
+    assert (
+        db.scalar(
+            select(TokenBlocklist.id).where(TokenBlocklist.user_id == original["id"])
+        )
+        is None
+    )
+    assert (
+        db.scalar(
+            select(TokenBlocklist.id).where(TokenBlocklist.user_id == other["id"])
+        )
+        is not None
+    )
+    assert (
+        client.get(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {other_tokens['access_token']}"},
+        ).json()
+        == other
+    )
+    assert client.delete("/api/v1/users/me", headers=headers).status_code == 401
+    for identifier in (original["email"], original["username"]):
+        assert (
+            client.post(
+                "/api/v1/auth/token",
+                data={
+                    "username": identifier,
+                    "password": REGISTER_PAYLOAD["password"],
+                },
+            ).status_code
+            == 401
+        )
+
+    replacement = client.post("/api/v1/users", json=REGISTER_PAYLOAD)
+    assert replacement.status_code == 201
+    assert replacement.json()["user"]["id"] != original["id"]
+    # Reusing the identifiers must not revive any deleted account's tokens.
+    for tokens in (first, second, third):
+        access = {"Authorization": f"Bearer {tokens['access_token']}"}
+        refresh = {"Authorization": f"Bearer {tokens['refresh_token']}"}
+        assert client.get("/api/v1/users/me", headers=access).status_code == 401
+        assert (
+            client.patch(
+                "/api/v1/users/me", headers=access, json={"first_name": "Changed"}
+            ).status_code
+            == 401
+        )
+        assert client.post("/api/v1/auth/refresh", headers=refresh).status_code == 401
+        assert client.post("/api/v1/auth/logout", headers=access).status_code == 401
