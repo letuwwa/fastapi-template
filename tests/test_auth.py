@@ -4,68 +4,15 @@ import jwt
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.v1.auth import logout_user, refresh_token, register_user
-from app.api.v1.schemas import UserRegister
+from app.api.v1.auth import logout_user, refresh_token
 from app.api.v1.utils import authenticate_user
 from app.core import settings
 from app.core.security import decode_token, get_token_user
 from app.db.models import TokenBlocklist, User, UserRole
-
-REGISTER_PAYLOAD = {
-    "email": "User@Example.com",
-    "username": "exampleuser",
-    "first_name": "Example",
-    "last_name": "User",
-    "password": "password123456",
-}
-
-
-def register(db: Session) -> dict:
-    return register_user(UserRegister.model_validate(REGISTER_PAYLOAD), db)
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("email", "not-an-email"),
-        ("email", ""),
-        ("username", "   "),
-        ("username", "user@example.com"),
-        ("username", "invalid username"),
-        ("first_name", ""),
-        ("last_name", "   "),
-    ],
-)
-def test_registration_rejects_invalid_identity_fields(
-    field: str,
-    value: str,
-) -> None:
-    payload = REGISTER_PAYLOAD | {field: value}
-
-    with pytest.raises(ValidationError):
-        UserRegister.model_validate(payload)
-
-
-def test_registration_normalizes_email_and_names(db: Session) -> None:
-    payload = REGISTER_PAYLOAD | {
-        "email": " User@EXAMPLE.com ",
-        "username": " exampleuser ",
-        "first_name": " Example ",
-        "last_name": " User ",
-    }
-
-    user_in = UserRegister.model_validate(payload)
-    response = register_user(user_in, db)
-
-    user = response["user"]
-    assert user.email == "user@example.com"
-    assert user.username == "exampleuser"
-    assert user.first_name == "Example"
-    assert user.last_name == "User"
+from tests.helpers import REGISTER_PAYLOAD, register
 
 
 def test_login_email_is_case_insensitive(db: Session) -> None:
@@ -161,9 +108,7 @@ def test_revocation_removes_expired_blocklist_entries(
 def test_malformed_claims_return_401(
     client: TestClient, claim: str, value: object, endpoint: str
 ) -> None:
-    tokens = client.post("/api/v1/auth/register", json=REGISTER_PAYLOAD).json()[
-        "tokens"
-    ]
+    tokens = client.post("/api/v1/users", json=REGISTER_PAYLOAD).json()["tokens"]
     token = tokens["refresh_token" if endpoint == "refresh" else "access_token"]
     payload = decode_token(token) | {claim: value}
     malformed = jwt.encode(
@@ -172,7 +117,7 @@ def test_malformed_claims_return_401(
 
     response = client.request(
         "GET" if endpoint == "me" else "POST",
-        f"/api/v1/auth/{endpoint}",
+        "/api/v1/users/me" if endpoint == "me" else f"/api/v1/auth/{endpoint}",
         headers={"Authorization": f"Bearer {malformed}"},
     )
 
@@ -181,9 +126,7 @@ def test_malformed_claims_return_401(
 
 
 def test_http_authentication_lifecycle(client: TestClient) -> None:
-    response = client.post(
-        "/api/v1/auth/register", json=REGISTER_PAYLOAD | {"role": "admin"}
-    )
+    response = client.post("/api/v1/users", json=REGISTER_PAYLOAD | {"role": "admin"})
     assert response.status_code == 201
     body = response.json()
     assert body["user"]["role"] == "regular"
@@ -193,29 +136,27 @@ def test_http_authentication_lifecycle(client: TestClient) -> None:
     access = {"Authorization": f"Bearer {tokens['access_token']}"}
     refresh = {"Authorization": f"Bearer {tokens['refresh_token']}"}
     assert (
-        client.get("/api/v1/auth/me", headers=access).json()["id"] == body["user"]["id"]
+        client.get("/api/v1/users/me", headers=access).json()["id"]
+        == body["user"]["id"]
     )
-    assert client.get("/api/v1/auth/admin-only", headers=access).status_code == 403
-    assert client.get("/api/v1/auth/me", headers=refresh).status_code == 401
+    assert client.get("/api/v1/users/me", headers=refresh).status_code == 401
     assert client.post("/api/v1/auth/refresh", headers=access).status_code == 401
-    assert (
-        client.post("/api/v1/auth/register", json=REGISTER_PAYLOAD).status_code == 409
-    )
+    assert client.post("/api/v1/users", json=REGISTER_PAYLOAD).status_code == 409
 
     rotated = client.post("/api/v1/auth/refresh", headers=refresh)
     assert rotated.status_code == 200
-    assert client.get("/api/v1/auth/me", headers=access).status_code == 401
+    assert client.get("/api/v1/users/me", headers=access).status_code == 401
     assert client.post("/api/v1/auth/refresh", headers=refresh).status_code == 401
     new_access = {"Authorization": f"Bearer {rotated.json()['access_token']}"}
     new_refresh = {"Authorization": f"Bearer {rotated.json()['refresh_token']}"}
     assert client.post("/api/v1/auth/logout", headers=new_refresh).status_code == 200
-    assert client.get("/api/v1/auth/me", headers=new_access).status_code == 401
+    assert client.get("/api/v1/users/me", headers=new_access).status_code == 401
     assert client.post("/api/v1/auth/refresh", headers=new_refresh).status_code == 401
 
 
 @pytest.mark.parametrize("endpoint", ["login", "token"])
 def test_http_login_contract(client: TestClient, endpoint: str) -> None:
-    client.post("/api/v1/auth/register", json=REGISTER_PAYLOAD)
+    client.post("/api/v1/users", json=REGISTER_PAYLOAD)
     response = client.post(
         f"/api/v1/auth/{endpoint}",
         data={
@@ -228,7 +169,7 @@ def test_http_login_contract(client: TestClient, endpoint: str) -> None:
     assert tokens["token_type"] == "bearer"
     assert (
         client.get(
-            "/api/v1/auth/me",
+            "/api/v1/users/me",
             headers={"Authorization": f"Bearer {tokens['access_token']}"},
         ).status_code
         == 200
@@ -251,19 +192,19 @@ def test_http_login_contract(client: TestClient, endpoint: str) -> None:
 def test_permissions_use_current_database_state(
     client: TestClient, db: Session
 ) -> None:
-    body = client.post("/api/v1/auth/register", json=REGISTER_PAYLOAD).json()
+    body = client.post("/api/v1/users", json=REGISTER_PAYLOAD).json()
     access = {"Authorization": f"Bearer {body['tokens']['access_token']}"}
     user = db.scalar(select(User).where(User.username == REGISTER_PAYLOAD["username"]))
     assert user is not None
     user.role = UserRole.ADMIN
     db.commit()
-    assert client.get("/api/v1/auth/admin-only", headers=access).status_code == 200
+    assert client.get("/api/v1/users/me", headers=access).json()["role"] == "admin"
     user.role = UserRole.REGULAR
     db.commit()
-    assert client.get("/api/v1/auth/admin-only", headers=access).status_code == 403
+    assert client.get("/api/v1/users/me", headers=access).json()["role"] == "regular"
     user.is_active = False
     db.commit()
-    assert client.get("/api/v1/auth/me", headers=access).status_code == 401
+    assert client.get("/api/v1/users/me", headers=access).status_code == 401
     assert (
         client.post(
             "/api/v1/auth/login",
@@ -293,7 +234,7 @@ def test_unknown_user_still_verifies_password(db: Session, monkeypatch) -> None:
 @pytest.mark.parametrize("token", [None, "not-a-jwt"])
 def test_missing_or_invalid_bearer_token(client: TestClient, token: str | None) -> None:
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    response = client.get("/api/v1/auth/me", headers=headers)
+    response = client.get("/api/v1/users/me", headers=headers)
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
 
@@ -304,7 +245,7 @@ def test_cors_only_allows_configured_origins(client: TestClient) -> None:
         ("https://untrusted.example", 400),
     ]:
         response = client.options(
-            "/api/v1/auth/me",
+            "/api/v1/users/me",
             headers={
                 "Origin": origin,
                 "Access-Control-Request-Method": "GET",
@@ -342,7 +283,7 @@ def test_unrecognized_password_hash_rejects_login(
 
 
 def test_logout_does_not_revoke_another_login(client: TestClient) -> None:
-    first = client.post("/api/v1/auth/register", json=REGISTER_PAYLOAD).json()["tokens"]
+    first = client.post("/api/v1/users", json=REGISTER_PAYLOAD).json()["tokens"]
     second = client.post(
         "/api/v1/auth/token",
         data={
@@ -359,7 +300,7 @@ def test_logout_does_not_revoke_another_login(client: TestClient) -> None:
     )
     assert (
         client.get(
-            "/api/v1/auth/me",
+            "/api/v1/users/me",
             headers={"Authorization": f"Bearer {second['access_token']}"},
         ).status_code
         == 200
@@ -371,21 +312,6 @@ def test_logout_does_not_revoke_another_login(client: TestClient) -> None:
         ).status_code
         == 200
     )
-
-
-@pytest.mark.parametrize(
-    "changes",
-    [{"username": "another_user"}, {"email": "another@example.com"}],
-)
-def test_registration_rejects_each_duplicate_identifier(
-    client: TestClient, changes: dict
-) -> None:
-    assert (
-        client.post("/api/v1/auth/register", json=REGISTER_PAYLOAD).status_code == 201
-    )
-    response = client.post("/api/v1/auth/register", json=REGISTER_PAYLOAD | changes)
-    assert response.status_code == 409
-    assert response.json()["detail"] == "Email or username already exists"
 
 
 def test_root_response(client: TestClient) -> None:

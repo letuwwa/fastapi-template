@@ -33,6 +33,20 @@ class UserRegister(BaseModel):
         return str(value).lower()
 
 
+class UserUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: Email = None
+    username: Username = None
+    first_name: Name = None
+    last_name: Name = None
+
+    @field_validator("email", mode="after")
+    @classmethod
+    def normalize_email(cls, value: EmailStr) -> str:
+        return str(value).lower()
+
+
 class UserRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

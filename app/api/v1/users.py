@@ -1,0 +1,110 @@
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.api.v1.schemas import (
+    AuthResponse,
+    TokenPair,
+    UserRead,
+    UserRegister,
+    UserUpdate,
+)
+from app.api.v1.utils import create_token_pair
+from app.core.security import get_current_user, hash_password
+from app.db.deps import get_db
+from app.db.models import User, UserRole
+
+router = APIRouter(prefix="/users", tags=["users"])
+
+
+@router.post(
+    "",
+    response_model=AuthResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def register_user(
+    user_in: UserRegister,
+    db: Session = Depends(get_db),
+) -> dict[str, User | TokenPair]:
+    existing_user = db.scalar(
+        select(User).where(
+            or_(
+                User.email == user_in.email,
+                User.username == user_in.username,
+            )
+        )
+    )
+    if existing_user is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email or username already exists",
+        )
+
+    user = User(
+        email=user_in.email,
+        username=user_in.username,
+        first_name=user_in.first_name,
+        last_name=user_in.last_name,
+        hashed_password=hash_password(user_in.password),
+        role=UserRole.REGULAR,
+    )
+
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email or username already exists",
+        ) from exc
+
+    db.refresh(user)
+    return {
+        "user": user,
+        "tokens": create_token_pair(user),
+    }
+
+
+@router.get("/me", response_model=UserRead)
+def read_current_user(current_user: User = Depends(get_current_user)) -> User:
+    return current_user
+
+
+@router.patch("/me", response_model=UserRead)
+def update_current_user(
+    user_in: UserUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> User:
+    changes = user_in.model_dump(exclude_unset=True)
+    identifiers = [
+        getattr(User, field) == changes[field]
+        for field in ("email", "username")
+        if field in changes
+    ]
+    if (
+        identifiers
+        and db.scalar(
+            select(User.id).where(User.id != current_user.id, or_(*identifiers))
+        )
+        is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email or username already exists",
+        )
+
+    for field, value in changes.items():
+        setattr(current_user, field, value)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email or username already exists",
+        ) from exc
+    db.refresh(current_user)
+    return current_user

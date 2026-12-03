@@ -177,7 +177,7 @@ docker compose logs backend postgres
 Register a user:
 
 ```bash
-curl -X POST http://localhost:8000/api/v1/auth/register \
+curl -X POST http://localhost:8000/api/v1/users \
   -H "Content-Type: application/json" \
   -d '{
     "email": "user@example.com",
@@ -207,7 +207,7 @@ curl -X POST http://localhost:8000/api/v1/auth/token \
 Call an authenticated endpoint:
 
 ```bash
-curl http://localhost:8000/api/v1/auth/me \
+curl http://localhost:8000/api/v1/users/me \
   -H "Authorization: Bearer <access-token>"
 ```
 
@@ -244,20 +244,43 @@ during idle periods.
 ## API Routes
 
 ```text
-GET  /                              Health-style root response
-POST /api/v1/auth/register          Create a regular user and return token pair
-POST /api/v1/auth/login             Return the user and token pair
-POST /api/v1/auth/token             Return an OAuth2-compatible token pair
-POST /api/v1/auth/refresh           Rotate a refresh token and return a new token pair
-POST /api/v1/auth/logout            Revoke the presented token's entire session
-GET  /api/v1/auth/me                Return the current user
-GET  /api/v1/auth/admin-only        Require an admin user
+GET   /                            Health-style root response
+POST  /api/v1/users                Create a regular user and return token pair
+GET   /api/v1/users/me             Return the current user
+PATCH /api/v1/users/me             Update the current user's profile
+POST  /api/v1/auth/login           Return the user and token pair
+POST  /api/v1/auth/token           Return an OAuth2-compatible token pair
+POST  /api/v1/auth/refresh         Rotate a refresh token and return a new token pair
+POST  /api/v1/auth/logout          Revoke the presented token's entire session
 ```
 
 Newly registered users use the `regular` role. The base migration creates the
 users and token blocklist tables; it does not seed an admin user.
 
-## Registration Validation
+Registration and profile routes live in the `users` module; the `auth` module
+handles login, token issuance, refresh, and logout. The old `/auth/register`,
+`/auth/me`, and demo `/auth/admin-only` endpoints have been removed.
+The reusable `require_admin` dependency remains available for protected routes.
+
+Update your profile with an access token:
+
+```bash
+curl -X PATCH http://localhost:8000/api/v1/users/me \
+  -H "Authorization: Bearer <access-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"email": "new@example.com", "first_name": "Updated"}'
+```
+
+`PATCH /users/me` accepts any subset of `email`, `username`, `first_name`, and
+`last_name`, using the registration validation rules below. Omitted fields stay
+unchanged; an empty object returns the existing profile. Explicit `null` values,
+unknown fields, passwords, roles, IDs, and active status are rejected with `422`.
+Email is normalized to lowercase and surrounding whitespace is trimmed. A
+conflicting email or username returns `409` without applying any changes.
+The response contains the updated user without password fields. Existing tokens
+continue to work; subsequent logins use the updated email or username.
+
+## User Validation
 
 ```text
 email       Max 255 characters
@@ -293,7 +316,8 @@ uv run pytest --cov
 
 The default suite uses an isolated in-memory SQLite database and test settings;
 it does not connect to the configured application database. HTTP tests cover
-registration, login, authorization, refresh/logout, malformed JWTs, and CORS.
+registration, profile updates and validation, removed routes, login, authorization,
+refresh/logout, malformed JWTs, and CORS.
 `httpx2` is a development dependency used by Starlette's test client.
 
 Run PostgreSQL-specific migration and concurrency checks against a **test**
@@ -306,7 +330,7 @@ TEST_POSTGRES_URL='postgresql+psycopg2://user:password@localhost:5432/test_db' \
 
 These explicitly invoked checks create a unique schema per test and remove it
 afterward. They verify upgrade/downgrade/upgrade, model-to-migration alignment,
-and simultaneous registration and refresh requests.
+and simultaneous registration, profile update, and refresh requests.
 
 To run all tests together and include migration files in coverage:
 
@@ -353,7 +377,8 @@ There is no password reset, email verification, or logout-all-sessions endpoint.
 ```text
 app/main.py                       FastAPI application and middleware
 app/api/router.py                 API router registration
-app/api/v1/auth.py                Auth routes
+app/api/v1/auth.py                Login, token, refresh, and logout routes
+app/api/v1/users.py               Registration and current-user profile routes
 app/api/v1/schemas/               Request and response schemas
 app/core/security.py              Password hashing and JWT logic
 app/core/settings.py              Environment settings

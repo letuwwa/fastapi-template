@@ -66,3 +66,16 @@ def test_invalid_or_deleted_user_is_rejected(
     with pytest.raises(HTTPException) as error:
         get_token_user(db, payload, "access")
     assert_unauthorized(error)
+
+
+def test_admin_dependency_uses_current_role(db: Session) -> None:
+    from app.core.security import require_admin
+    from app.db.models import UserRole
+    from tests.helpers import register
+
+    user = register(db)["user"]
+    with pytest.raises(HTTPException) as error:
+        require_admin(user)
+    assert error.value.status_code == 403
+    user.role = UserRole.ADMIN
+    assert require_admin(user) is user
