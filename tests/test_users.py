@@ -74,6 +74,26 @@ def authorized_user(client: TestClient, **changes) -> tuple[dict, dict]:
     return body["user"], {"Authorization": f"Bearer {body['tokens']['access_token']}"}
 
 
+def delete_account(client: TestClient, headers: dict, **changes):
+    return client.request(
+        "DELETE",
+        "/api/v1/users/me",
+        headers=headers,
+        json={"current_password": REGISTER_PAYLOAD["password"]} | changes,
+    )
+
+
+def login(client: TestClient, password: str = REGISTER_PAYLOAD["password"]):
+    return client.post(
+        "/api/v1/auth/token",
+        data={"username": REGISTER_PAYLOAD["username"], "password": password},
+    )
+
+
+def bearer(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}"}
+
+
 def test_profile_update_is_partial_normalized_and_persistent(
     client: TestClient,
 ) -> None:
@@ -86,6 +106,7 @@ def test_profile_update_is_partial_normalized_and_persistent(
             "username": " new_user ",
             "first_name": " New ",
             "last_name": " Name ",
+            "current_password": REGISTER_PAYLOAD["password"],
         },
     )
     assert response.status_code == 200
@@ -166,7 +187,11 @@ def test_profile_update_duplicate_is_atomic(
     response = client.patch(
         "/api/v1/users/me",
         headers=headers,
-        json={field: value, "first_name": "Changed"},
+        json={
+            field: value,
+            "first_name": "Changed",
+            "current_password": REGISTER_PAYLOAD["password"],
+        },
     )
     assert response.status_code == 409
     assert response.json()["detail"] == "Email or username already exists"
@@ -228,6 +253,8 @@ def test_old_routes_are_removed(client: TestClient) -> None:
         assert client.request(method, f"/api/v1{path}").status_code == 404
     paths = client.get("/openapi.json").json()["paths"]
     assert "/api/v1/users" in paths
+    assert "/api/v1/users/me/password" in paths
+    assert "/api/v1/auth/logout-all" in paths
     assert set(paths["/api/v1/users/me"]) == {"get", "patch", "delete"}
     assert not any(
         path in paths
@@ -312,7 +339,7 @@ def test_account_deletion_removes_account_and_invalidates_all_sessions(
     )
 
     headers = {"Authorization": f"Bearer {second['access_token']}"}
-    response = client.delete("/api/v1/users/me", headers=headers)
+    response = delete_account(client, headers)
     assert response.status_code == 204
     assert response.content == b""
     assert db.get(User, UUID(original["id"])) is None
@@ -335,7 +362,7 @@ def test_account_deletion_removes_account_and_invalidates_all_sessions(
         ).json()
         == other
     )
-    assert client.delete("/api/v1/users/me", headers=headers).status_code == 401
+    assert delete_account(client, headers).status_code == 401
     for identifier in (original["email"], original["username"]):
         assert (
             client.post(
@@ -412,3 +439,120 @@ def test_unencodable_json_key_returns_422(client: TestClient) -> None:
         headers=headers | {"Content-Type": "application/json"},
     )
     assert response.status_code == 422
+
+
+def assert_session_revoked(client: TestClient, tokens: dict) -> None:
+    access = bearer(tokens["access_token"])
+    refresh = bearer(tokens["refresh_token"])
+    assert client.get("/api/v1/users/me", headers=access).status_code == 401
+    assert client.post("/api/v1/auth/refresh", headers=refresh).status_code == 401
+    assert client.post("/api/v1/auth/logout", headers=refresh).status_code == 401
+
+
+def test_password_change_revokes_other_sessions(client: TestClient) -> None:
+    first = client.post("/api/v1/users", json=REGISTER_PAYLOAD).json()["tokens"]
+    second = login(client).json()
+    _, other_headers = authorized_user(
+        client, email="other@example.com", username="other_user"
+    )
+    response = client.post(
+        "/api/v1/users/me/password",
+        headers=bearer(second["access_token"]),
+        json={
+            "current_password": REGISTER_PAYLOAD["password"],
+            "new_password": "new-password-123",
+        },
+    )
+    assert response.status_code == 200
+    for tokens in (first, second):
+        assert_session_revoked(client, tokens)
+    new = response.json()
+    assert (
+        client.get("/api/v1/users/me", headers=bearer(new["access_token"])).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/v1/auth/refresh", headers=bearer(new["refresh_token"])
+        ).status_code
+        == 200
+    )
+    assert client.get("/api/v1/users/me", headers=other_headers).status_code == 200
+    assert login(client).status_code == 401
+    assert login(client, "new-password-123").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({"current_password": "wrong"}, 403),
+        ({"current_password": None}, 422),
+        ({"new_password": "short"}, 422),
+        ({"new_password": "x" * 129}, 422),
+        ({"role": "admin"}, 422),
+    ],
+)
+def test_rejected_password_change_has_no_effect(
+    client: TestClient, changes: dict, expected: int
+) -> None:
+    _, headers = authorized_user(client)
+    payload = {
+        "current_password": REGISTER_PAYLOAD["password"],
+        "new_password": "new-password-123",
+    } | changes
+    response = client.post("/api/v1/users/me/password", headers=headers, json=payload)
+    assert response.status_code == expected
+    assert client.get("/api/v1/users/me", headers=headers).status_code == 200
+    assert login(client).status_code == 200
+
+
+def test_logout_all_revokes_every_session_of_only_that_user(
+    client: TestClient,
+) -> None:
+    first = client.post("/api/v1/users", json=REGISTER_PAYLOAD).json()["tokens"]
+    second = login(client).json()
+    _, other_headers = authorized_user(
+        client, email="other@example.com", username="other_user"
+    )
+    response = client.post(
+        "/api/v1/auth/logout-all", headers=bearer(first["access_token"])
+    )
+    assert response.status_code == 200
+    for tokens in (first, second):
+        assert_session_revoked(client, tokens)
+    assert client.get("/api/v1/users/me", headers=other_headers).status_code == 200
+    assert login(client).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("POST", "/api/v1/users/me/password"), ("POST", "/api/v1/auth/logout-all")],
+)
+def test_session_wide_actions_reject_refresh_and_missing_tokens(
+    client: TestClient, method: str, path: str
+) -> None:
+    tokens = client.post("/api/v1/users", json=REGISTER_PAYLOAD).json()["tokens"]
+    for headers in ({}, bearer(tokens["refresh_token"])):
+        assert client.request(method, path, headers=headers).status_code == 401
+
+
+@pytest.mark.parametrize("extra", [{}, {"current_password": "wrong"}])
+def test_email_change_requires_current_password(
+    client: TestClient, extra: dict
+) -> None:
+    original, headers = authorized_user(client)
+    response = client.patch(
+        "/api/v1/users/me",
+        headers=headers,
+        json={"email": "new@example.com", "first_name": "Changed"} | extra,
+    )
+    assert response.status_code == 403
+    assert client.get("/api/v1/users/me", headers=headers).json() == original
+
+
+def test_account_deletion_requires_current_password(client: TestClient) -> None:
+    original, headers = authorized_user(client)
+    assert client.delete("/api/v1/users/me", headers=headers).status_code == 422
+    response = delete_account(client, headers, current_password="wrong")
+    assert response.status_code == 403
+    assert client.get("/api/v1/users/me", headers=headers).json() == original

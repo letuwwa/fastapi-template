@@ -22,6 +22,7 @@ def test_offline_migration_sql_contains_schema_and_reverse_operations() -> None:
     assert "CREATE INDEX ix_token_blocklist_expires_at" in upgrade_sql
     assert "ck_users_username_no_at" in upgrade_sql
     assert "CREATE UNIQUE INDEX uq_users_username_lower" in upgrade_sql
+    assert "token_version INTEGER DEFAULT 0 NOT NULL" in upgrade_sql
     assert "COMMIT;" in upgrade_sql
 
     output.seek(0)

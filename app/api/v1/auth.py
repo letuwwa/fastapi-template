@@ -10,6 +10,7 @@ from app.api.v1.schemas import AuthResponse, TokenPair
 from app.api.v1.utils import authenticate_user, create_token_pair
 from app.core.security import (
     decode_token,
+    get_current_user,
     get_token_user,
     lock_user,
     oauth2_scheme,
@@ -92,6 +93,17 @@ def logout_user(
     revoke_session(db, payload, user)
 
     return {"message": "Session revoked"}
+
+
+@router.post("/logout-all")
+def logout_all_sessions(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    lock_user(db, current_user)
+    current_user.token_version += 1
+    db.commit()
+    return {"message": "All sessions revoked"}
 
 
 def revoke_session(db: Session, payload: dict, user: User) -> None:

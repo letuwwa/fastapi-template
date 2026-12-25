@@ -25,6 +25,8 @@ Name = Annotated[
     ),
 ]
 Email = Annotated[EmailStr, StringConstraints(max_length=255)]
+Password = Annotated[str, StringConstraints(min_length=8, max_length=128)]
+CurrentPassword = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 
 
 class UserRegister(BaseModel):
@@ -32,7 +34,7 @@ class UserRegister(BaseModel):
     username: Username
     first_name: Name
     last_name: Name
-    password: Annotated[str, StringConstraints(min_length=8, max_length=128)]
+    password: Password
 
     @field_validator("email", mode="after")
     @classmethod
@@ -47,11 +49,26 @@ class UserUpdate(BaseModel):
     username: Username = None
     first_name: Name = None
     last_name: Name = None
+    # Required only when the email address changes.
+    current_password: CurrentPassword = None
 
     @field_validator("email", mode="after")
     @classmethod
     def normalize_email(cls, value: EmailStr) -> str:
         return str(value).lower()
+
+
+class PasswordChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: CurrentPassword
+    new_password: Password
+
+
+class AccountDeletion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: CurrentPassword
 
 
 class UserRead(BaseModel):

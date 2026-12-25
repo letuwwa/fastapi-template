@@ -4,13 +4,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.v1.schemas import (
+    AccountDeletion,
     AuthResponse,
+    PasswordChange,
     TokenPair,
     UserRead,
     UserRegister,
     UserUpdate,
 )
-from app.api.v1.utils import create_token_pair
+from app.api.v1.utils import create_token_pair, verify_current_password
 from app.core.security import get_current_user, hash_password, lock_user
 from app.db.deps import get_db
 from app.db.models import TokenBlocklist, User, UserRole
@@ -78,8 +80,11 @@ def update_current_user(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> UserRead:
+    changes = user_in.model_dump(exclude_unset=True, exclude={"current_password"})
+    if changes.get("email", current_user.email) != current_user.email:
+        verify_current_password(current_user, user_in.current_password)
+
     lock_user(db, current_user)
-    changes = user_in.model_dump(exclude_unset=True)
     identifiers = []
     if "email" in changes:
         identifiers.append(User.email == changes["email"])
@@ -112,11 +117,31 @@ def update_current_user(
     return updated_user
 
 
+@router.post("/me/password", response_model=TokenPair)
+def change_password(
+    password_in: PasswordChange,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TokenPair:
+    verify_current_password(current_user, password_in.current_password)
+    hashed_password = hash_password(password_in.new_password)
+
+    # A concurrent password change bumps the version, so this lock rejects us.
+    lock_user(db, current_user)
+    current_user.hashed_password = hashed_password
+    current_user.token_version += 1
+    tokens = create_token_pair(current_user)
+    db.commit()
+    return tokens
+
+
 @router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
 def delete_current_user(
+    deletion_in: AccountDeletion,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Response:
+    verify_current_password(current_user, deletion_in.current_password)
     lock_user(db, current_user)
     db.execute(
         delete(TokenBlocklist).where(TokenBlocklist.user_id == str(current_user.id))

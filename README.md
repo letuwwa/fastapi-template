@@ -1,8 +1,9 @@
 # FastAPI Template
 
 FastAPI starter project with PostgreSQL, SQLAlchemy, Alembic migrations, JWT
-authentication, password hashing, refresh tokens, logout token revocation, CORS,
-Docker, and role-based admin protection.
+authentication with refresh-token rotation, session revocation, password changes,
+CORS, Docker, and a reusable admin-role dependency. See [Known Gaps](#known-gaps)
+for what it does not include.
 
 ## Stack
 
@@ -71,34 +72,39 @@ Run migrations:
 uv run alembic upgrade head
 ```
 
-The base migration `2f6c0a9d41be` includes the username constraint, the
-case-insensitive username index, and the token blocklist expiry index. Databases
-created from an earlier base cannot be upgraded automatically: Alembic reports
-that it cannot locate their revision. Back up the database and use this path:
+The template keeps a single base migration, `c4e17b82d95a`, which creates the
+whole schema. Projects built from the template should add new migrations on top.
 
-1. The database must match the previous base, `8489b5758f6b`, including its
-   username constraint and expiry index. If it is at the older head
-   `7c91e2b4a6d8`, its schema already matches. Otherwise, use a checkout from
-   before the first squash to upgrade to `7c91e2b4a6d8`. This includes databases
-   that applied the original `8489b5758f6b` before the constraint and index were
-   folded into it. Rename any existing usernames containing `@` before applying
-   the old username constraint migration.
-2. Find usernames that differ only by case, and rename them:
+Databases created from an earlier base cannot be upgraded automatically: Alembic
+reports that it cannot locate their revision. Check the current one with
+`SELECT version_num FROM alembic_version`, back up the database, then:
+
+1. From `8489b5758f6b` or the older head `7c91e2b4a6d8`, first rename any
+   usernames that differ only by case, then add the username index:
 
    ```sql
    SELECT lower(username), count(*) FROM users
    GROUP BY lower(username) HAVING count(*) > 1;
-   ```
 
-3. Add the index:
-
-   ```sql
    CREATE UNIQUE INDEX uq_users_username_lower ON users (lower(username));
    ```
 
-4. From the current checkout, run `uv run alembic stamp --purge 2f6c0a9d41be`
-   to record the new base revision, then `uv run alembic check` to confirm that
-   the schema matches.
+   A database at `8489b5758f6b` must already have the `ck_users_username_no_at`
+   constraint and the `ix_token_blocklist_expires_at` index. If it does not, use
+   a checkout from before the first squash to upgrade it to `7c91e2b4a6d8`,
+   renaming any usernames that contain `@` beforehand.
+2. From any earlier base, including `2f6c0a9d41be`, add the token version:
+
+   ```sql
+   ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 0 NOT NULL;
+   ```
+
+3. From the current checkout, record the new base and confirm the schema matches:
+
+   ```bash
+   uv run alembic stamp --purge c4e17b82d95a
+   uv run alembic check
+   ```
 
 Downgrading to `base` drops the application tables and the `user_role` enum.
 
@@ -243,12 +249,40 @@ curl -X POST http://localhost:8000/api/v1/auth/logout \
   -H "Authorization: Bearer <access-or-refresh-token>"
 ```
 
+Logout every session of the current user, including the presented one:
+
+```bash
+curl -X POST http://localhost:8000/api/v1/auth/logout-all \
+  -H "Authorization: Bearer <access-token>"
+```
+
+Change the password. This also revokes every existing session and returns a new
+token pair, which the client must use from then on:
+
+```bash
+curl -X POST http://localhost:8000/api/v1/users/me/password \
+  -H "Authorization: Bearer <access-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"current_password": "password123456", "new_password": "new-password-123"}'
+```
+
+Changing the password, changing the email address, and deleting the account all
+require `current_password`. An incorrect password returns `403` rather than `401`,
+so clients can tell it apart from an expired token. Omitting it returns `422` for
+password changes and account deletion, and `403` for email changes.
+
+Each token carries the user's `token_version`. Logging out everywhere or changing
+the password increments it, which invalidates all earlier tokens. Tokens issued
+before this claim was introduced are rejected, so those users must log in again.
+
 Refresh rotation is single-use: concurrent requests using the same refresh
 token allow only one success; the other returns `401`. Clients should serialize
 refresh requests. A successful refresh starts a new session with a fresh refresh
 lifetime. Logout revokes only the presented pair, not other logins or a newer
 pair created by an earlier refresh. Authorization checks the user's current
-database role and active status, rather than trusting the role stored in the JWT.
+database role, active status, and token version, rather than trusting the role
+stored in the JWT. Writes to the same account are serialized; a request returns
+`401` if the account was deleted or its password changed after it authenticated.
 
 Malformed, expired, or revoked tokens return `401` with a Bearer challenge.
 An unrecognized stored password hash also rejects login with `401` and emits a
@@ -265,17 +299,19 @@ POST  /api/v1/users                Create a regular user and return token pair
 GET   /api/v1/users/me             Return the current user
 PATCH /api/v1/users/me             Update the current user's profile
 DELETE /api/v1/users/me            Permanently delete the current account
+POST  /api/v1/users/me/password    Change the password and revoke all sessions
 POST  /api/v1/auth/login           Return the user and token pair
 POST  /api/v1/auth/token           Return an OAuth2-compatible token pair
 POST  /api/v1/auth/refresh         Rotate a refresh token and return a new token pair
 POST  /api/v1/auth/logout          Revoke the presented token's entire session
+POST  /api/v1/auth/logout-all      Revoke all of the user's sessions
 ```
 
 Newly registered users use the `regular` role. The base migration creates the
 users and token blocklist tables; it does not seed an admin user.
 
-Registration and profile routes live in the `users` module; the `auth` module
-handles login, token issuance, refresh, and logout. The old `/auth/register`,
+Registration, profile, and password routes live in the `users` module; the `auth`
+module handles login, token issuance, refresh, and logout. The old `/auth/register`,
 `/auth/me`, and demo `/auth/admin-only` endpoints have been removed.
 The reusable `require_admin` dependency remains available for protected routes.
 
@@ -285,13 +321,14 @@ Update your profile with an access token:
 curl -X PATCH http://localhost:8000/api/v1/users/me \
   -H "Authorization: Bearer <access-token>" \
   -H "Content-Type: application/json" \
-  -d '{"email": "new@example.com", "first_name": "Updated"}'
+  -d '{"email": "new@example.com", "first_name": "Updated", "current_password": "password123456"}'
 ```
 
 `PATCH /users/me` accepts any subset of `email`, `username`, `first_name`, and
 `last_name`, using the registration validation rules below. Omitted fields stay
-unchanged; an empty object returns the existing profile. Explicit `null` values,
-unknown fields, passwords, roles, IDs, and active status are rejected with `422`.
+unchanged; an empty object returns the existing profile. Changing the email also
+requires `current_password`; other changes do not. Explicit `null` values,
+unknown fields, new passwords, roles, IDs, and active status are rejected with `422`.
 Email is normalized to lowercase and surrounding whitespace is trimmed. A
 conflicting email or username returns `409` without applying any changes.
 The response contains the updated user without password fields. Existing tokens
@@ -301,7 +338,9 @@ Delete your account with an access token:
 
 ```bash
 curl -X DELETE http://localhost:8000/api/v1/users/me \
-  -H "Authorization: Bearer <access-token>"
+  -H "Authorization: Bearer <access-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"current_password": "password123456"}'
 ```
 
 `DELETE /api/v1/users/me` permanently removes the authenticated user's account
@@ -354,9 +393,9 @@ uv run pytest --cov
 
 The default suite uses an isolated in-memory SQLite database and test settings;
 it does not connect to the configured application database. HTTP tests cover
-registration, profile updates and validation, account deletion and session invalidation,
-removed routes, login, authorization,
-refresh/logout, malformed JWTs, and CORS.
+registration, profile updates and validation, password changes, account deletion,
+session invalidation, removed routes, login, authorization, refresh/logout,
+malformed JWTs, and CORS.
 `httpx2` is a development dependency used by Starlette's test client.
 
 Run PostgreSQL-specific migration and concurrency checks against a **test**
@@ -369,7 +408,8 @@ TEST_POSTGRES_URL='postgresql+psycopg2://user:password@localhost:5432/test_db' \
 
 These explicitly invoked checks create a unique schema per test and remove it
 afterward. They verify upgrade/downgrade/upgrade, model-to-migration alignment,
-and simultaneous registration, profile update, and refresh requests.
+username uniqueness, simultaneous registration, profile update, and refresh
+requests, and account changes that overlap a deletion or password change.
 
 To run all tests together and include migration files in coverage:
 
@@ -400,16 +440,39 @@ the full lockfile. To check the existing lockfile without upgrading, run
 ## Deployment Boundaries
 
 Before public exposure, configure HTTPS, trusted proxy handling, request/body
-limits, and rate limits for registration, login, and refresh at your gateway or
-shared application infrastructure. Unknown-user login attempts verify a dummy
+limits, and rate limits at your gateway or shared application infrastructure.
+Rate-limit registration, login, refresh, and every endpoint that accepts
+`current_password`, which a stolen access token could otherwise be used to guess. Unknown-user login attempts verify a dummy
 password hash, but that does not prevent brute force or resource exhaustion.
 Registration intentionally reports duplicate identifiers with `409`.
 
 Use separate signing secrets and least-privilege database credentials for each
 environment. Secret fields are omitted from settings representations and text
 validation errors; do not log settings dictionaries, tokens, or passwords.
-There is no password reset, email verification, or logout-all-sessions endpoint.
-`GET /` checks that the API process responds; it does not check database health.
+
+## Known Gaps
+
+Needed before real users:
+
+- **Rate limiting:** the application does not limit requests or failed logins.
+- **Password reset:** a user who forgets their password cannot recover the account.
+- **Email verification:** anyone can register, or change to, an address they do not
+  own.
+- **Persistent storage:** Compose keeps PostgreSQL data in an anonymous volume, and
+  there are no backups.
+
+Smaller gaps:
+
+- **First admin:** there is no command to grant the `admin` role; it must be set in
+  the database. No bundled route uses `require_admin` yet.
+- **Health check:** `GET /` only checks that the API process responds, so it and the
+  Compose health check pass while the database is down.
+- **Refresh token reuse:** replaying a used refresh token returns `401` but does not
+  revoke the session created from it. Use `logout-all` or change the password.
+- **Migrations at startup:** every container runs `alembic upgrade head` when it
+  starts. Run migrations as a separate step before using several replicas.
+- **Observability:** there is no structured request logging, metrics, or tracing.
+- **Dependency automation:** CI does not audit dependencies or build the Docker image.
 
 ## Project Layout
 
@@ -417,9 +480,9 @@ There is no password reset, email verification, or logout-all-sessions endpoint.
 app/main.py                       FastAPI application and middleware
 app/api/router.py                 API router registration
 app/api/v1/auth.py                Login, token, refresh, and logout routes
-app/api/v1/users.py               Registration and current-user profile routes
+app/api/v1/users.py               Registration, profile, password, and account deletion routes
 app/api/v1/schemas/               Request and response schemas
-app/core/security.py              Password hashing and JWT logic
+app/core/security.py              Password hashing, JWT logic, and account locking
 app/core/settings.py              Environment settings
 app/db/deps.py                    Database session dependency
 app/db/models/base_model.py       Shared model fields

@@ -63,3 +63,17 @@ def authenticate_user(db: Session, username: str, password: str) -> User:
         )
 
     return user
+
+
+def verify_current_password(user: User, password: str | None) -> None:
+    # 403 rather than 401: the token is valid, so clients should not refresh it.
+    if password is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Current password is required",
+        )
+    if not verify_password(password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Current password is incorrect",
+        )

@@ -20,9 +20,21 @@ from sqlalchemy.orm import Session
 
 from alembic import command
 from app.api.v1 import auth, users
-from app.api.v1.schemas import UserRegister, UserUpdate
+from app.api.v1.schemas import (
+    AccountDeletion,
+    PasswordChange,
+    UserRegister,
+    UserUpdate,
+)
+from app.api.v1.utils import authenticate_user, create_token_pair
 from app.core.security import decode_token, get_token_user
 from app.db.models import TokenBlocklist, User
+
+PASSWORD = "password123456"
+DELETION = AccountDeletion(current_password=PASSWORD)
+PASSWORD_CHANGE = PasswordChange(
+    current_password=PASSWORD, new_password="new-password-123"
+)
 
 
 @pytest.fixture
@@ -163,7 +175,13 @@ def test_concurrent_profile_updates_enforce_uniqueness(
             user = db.get(User, user_id)
             try:
                 users.update_current_user(
-                    UserUpdate.model_validate({field: value, "first_name": "Changed"}),
+                    UserUpdate.model_validate(
+                        {
+                            field: value,
+                            "first_name": "Changed",
+                            "current_password": PASSWORD,
+                        }
+                    ),
                     user,
                     db,
                 )
@@ -199,12 +217,26 @@ def run_account_operation(operation: str, user, tokens, db: Session):
     if operation == "update":
         return users.update_current_user(UserUpdate(first_name="Changed"), user, db)
     if operation == "delete":
-        return users.delete_current_user(user, db)
+        return users.delete_current_user(DELETION, user, db)
+    if operation == "password":
+        return users.change_password(PASSWORD_CHANGE, user, db)
+    if operation == "logout-all":
+        return auth.logout_all_sessions(user, db)
     token = tokens.refresh_token if operation == "refresh" else tokens.access_token
     return auth.revoke_session(db, decode_token(token), user)
 
 
-@pytest.mark.parametrize("operation", ["update", "delete", "refresh", "logout"])
+ACCOUNT_OPERATIONS = [
+    "update",
+    "delete",
+    "refresh",
+    "logout",
+    "password",
+    "logout-all",
+]
+
+
+@pytest.mark.parametrize("operation", ACCOUNT_OPERATIONS)
 def test_operation_after_account_deletion_returns_401(
     postgres_engine: Engine, operation: str
 ) -> None:
@@ -214,7 +246,7 @@ def test_operation_after_account_deletion_returns_401(
     with Session(postgres_engine) as db, Session(postgres_engine) as other:
         # Authenticate first, then let another request delete the account.
         user = get_token_user(db, decode_token(tokens.access_token), "access")
-        users.delete_current_user(other.get(User, user.id), other)
+        users.delete_current_user(DELETION, other.get(User, user.id), other)
         with pytest.raises(HTTPException) as error:
             run_account_operation(operation, user, tokens, db)
         assert error.value.status_code == 401
@@ -258,7 +290,7 @@ def test_deletion_waits_for_concurrent_write(
         assert write_locked.wait(10)
         with Session(postgres_engine) as db:
             user = get_token_user(db, decode_token(tokens.access_token), "access")
-            return users.delete_current_user(user, db).status_code
+            return users.delete_current_user(DELETION, user, db).status_code
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         deletion = executor.submit(delete_account)
@@ -294,3 +326,39 @@ def test_database_rejects_usernames_differing_only_by_case(
         )
         with pytest.raises(IntegrityError, match="uq_users_username_lower"):
             db.commit()
+
+
+@pytest.mark.parametrize("operation", ACCOUNT_OPERATIONS)
+def test_operation_after_password_change_returns_401(
+    postgres_engine: Engine, operation: str
+) -> None:
+    migrate(postgres_engine, "upgrade", "head")
+    with Session(postgres_engine) as db:
+        tokens = register_race_user(db)["tokens"]
+    with Session(postgres_engine) as db, Session(postgres_engine) as other:
+        # Authenticate first, then let another request change the password.
+        user = get_token_user(db, decode_token(tokens.access_token), "access")
+        new_tokens = users.change_password(
+            PASSWORD_CHANGE, other.get(User, user.id), other
+        )
+        with pytest.raises(HTTPException) as error:
+            run_account_operation(operation, user, tokens, db)
+        assert error.value.status_code == 401
+        db.rollback()
+        payload = decode_token(new_tokens.access_token)
+        assert get_token_user(db, payload, "access").first_name == "Race"
+
+
+def test_login_racing_password_change_yields_unusable_tokens(
+    postgres_engine: Engine,
+) -> None:
+    migrate(postgres_engine, "upgrade", "head")
+    with Session(postgres_engine) as db:
+        user_id = register_race_user(db)["user"].id
+    with Session(postgres_engine) as db, Session(postgres_engine) as other:
+        user = authenticate_user(db, "raceuser", PASSWORD)
+        users.change_password(PASSWORD_CHANGE, other.get(User, user_id), other)
+        tokens = create_token_pair(user)
+        with pytest.raises(HTTPException) as error:
+            get_token_user(other, decode_token(tokens.access_token), "access")
+        assert error.value.status_code == 401

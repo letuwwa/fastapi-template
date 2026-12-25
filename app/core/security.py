@@ -72,7 +72,7 @@ def decode_token(token: str) -> dict[str, Any]:
             settings.jwt_secret_key,
             algorithms=[settings.jwt_algorithm],
             options={
-                "require": ["exp", "jti", "session_exp", "sid", "sub", "type"],
+                "require": ["exp", "jti", "session_exp", "sid", "sub", "type", "ver"],
             },
         )
     except (jwt.InvalidTokenError, TypeError, ValueError, OverflowError) as exc:
@@ -80,6 +80,8 @@ def decode_token(token: str) -> dict[str, Any]:
 
     # PyJWT checks registered claims, but our session claims need validation too.
     if payload.get("type") not in ("access", "refresh"):
+        raise _credentials_exception()
+    if type(payload["ver"]) is not int:
         raise _credentials_exception()
     for claim in ("jti", "sid"):
         value = payload[claim]
@@ -132,16 +134,22 @@ def get_token_user(db: Session, payload: dict[str, Any], token_type: str) -> Use
         raise _credentials_exception() from exc
 
     user = db.get(User, user_id)
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or payload.get("ver") != user.token_version:
         raise _credentials_exception()
 
     return user
 
 
 def lock_user(db: Session, user: User) -> None:
-    """Serialize account writes, rejecting users deleted since authentication."""
-    locked_id = db.scalar(select(User.id).where(User.id == user.id).with_for_update())
-    if locked_id is None:
+    """Serialize account writes.
+
+    Reject requests whose user was deleted, or whose sessions were all revoked,
+    after they authenticated.
+    """
+    token_version = db.scalar(
+        select(User.token_version).where(User.id == user.id).with_for_update()
+    )
+    if token_version is None or token_version != user.token_version:
         raise _credentials_exception()
 
 
@@ -159,6 +167,7 @@ def _create_token(
     payload = {
         "sub": str(user.id),
         "role": user.role.value,
+        "ver": user.token_version,
         "type": token_type,
         "jti": str(uuid4()),
         "sid": session_id,

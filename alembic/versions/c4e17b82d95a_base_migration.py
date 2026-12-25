@@ -1,8 +1,8 @@
 """base migration
 
-Revision ID: 2f6c0a9d41be
+Revision ID: c4e17b82d95a
 Revises:
-Create Date: 2026-12-25 12:00:00.000000
+Create Date: 2026-12-25 15:00:00.000000
 
 """
 
@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "2f6c0a9d41be"
+revision: str = "c4e17b82d95a"
 down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
@@ -34,6 +34,9 @@ def upgrade() -> None:
         ),
         sa.Column("id", sa.Uuid(), nullable=False),
         sa.Column("is_active", sa.Boolean(), nullable=False),
+        sa.Column(
+            "token_version", sa.Integer(), server_default=sa.text("0"), nullable=False
+        ),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),

@@ -18,6 +18,7 @@ def token_claims() -> dict:
         "type": "access",
         "jti": str(uuid4()),
         "sid": str(uuid4()),
+        "ver": 0,
         "exp": int((now + timedelta(minutes=5)).timestamp()),
         "session_exp": int((now + timedelta(days=1)).timestamp()),
     }
@@ -32,7 +33,9 @@ def assert_unauthorized(error: pytest.ExceptionInfo[HTTPException]) -> None:
     assert error.value.headers == {"WWW-Authenticate": "Bearer"}
 
 
-@pytest.mark.parametrize("claim", ["sub", "type", "jti", "sid", "exp", "session_exp"])
+@pytest.mark.parametrize(
+    "claim", ["sub", "type", "jti", "sid", "ver", "exp", "session_exp"]
+)
 def test_missing_required_claim_is_rejected(token_claims: dict, claim: str) -> None:
     del token_claims[claim]
     with pytest.raises(HTTPException) as error:

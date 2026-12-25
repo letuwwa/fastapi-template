@@ -51,3 +51,10 @@ class User(BaseModel):
     )
 
     is_active: Mapped[bool] = mapped_column(default=True)
+
+    # Tokens carry this value; incrementing it invalidates every issued token.
+    token_version: Mapped[int] = mapped_column(
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
