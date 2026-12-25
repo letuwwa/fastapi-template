@@ -383,8 +383,8 @@ Use the filesystem path `./alembic` for coverage to avoid selecting the installe
 Alembic library. The default suite also checks offline migration SQL generation.
 
 [GitHub Actions](.github/workflows/tests.yml) runs that command on pull
-requests and pushes to `main`, using a PostgreSQL 18 service. Ruff checks
-are run separately with the commands above.
+requests and pushes to `main`, using a PostgreSQL 18 service. A separate job
+runs the Ruff lint and formatting checks.
 
 Update and inspect dependencies:
 
@@ -431,5 +431,5 @@ Dockerfile                        Backend image
 docker/entrypoint.sh              Migrations and container process startup
 tests/                            API, security, settings, and database tests
 tests/postgres_checks.py          Explicit PostgreSQL migration and concurrency checks
-.github/workflows/tests.yml       CI for the default and PostgreSQL test suites
+.github/workflows/tests.yml       CI for Ruff and the default and PostgreSQL test suites
 ```
