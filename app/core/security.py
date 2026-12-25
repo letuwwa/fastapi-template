@@ -138,6 +138,13 @@ def get_token_user(db: Session, payload: dict[str, Any], token_type: str) -> Use
     return user
 
 
+def lock_user(db: Session, user: User) -> None:
+    """Serialize account writes, rejecting users deleted since authentication."""
+    locked_id = db.scalar(select(User.id).where(User.id == user.id).with_for_update())
+    if locked_id is None:
+        raise _credentials_exception()
+
+
 def _create_token(
     user: User,
     token_type: str,

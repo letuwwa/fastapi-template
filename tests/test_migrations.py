@@ -21,6 +21,7 @@ def test_offline_migration_sql_contains_schema_and_reverse_operations() -> None:
     assert "CREATE TABLE token_blocklist" in upgrade_sql
     assert "CREATE INDEX ix_token_blocklist_expires_at" in upgrade_sql
     assert "ck_users_username_no_at" in upgrade_sql
+    assert "CREATE UNIQUE INDEX uq_users_username_lower" in upgrade_sql
     assert "COMMIT;" in upgrade_sql
 
     output.seek(0)
@@ -30,5 +31,6 @@ def test_offline_migration_sql_contains_schema_and_reverse_operations() -> None:
     assert "DROP TABLE users" in downgrade_sql
     assert "DROP TABLE token_blocklist" in downgrade_sql
     assert "DROP INDEX ix_token_blocklist_expires_at" in downgrade_sql
+    assert "DROP INDEX uq_users_username_lower" in downgrade_sql
     assert "DROP TYPE user_role" in downgrade_sql
     assert "COMMIT;" in downgrade_sql

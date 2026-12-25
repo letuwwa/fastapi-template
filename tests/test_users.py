@@ -18,6 +18,8 @@ from tests.helpers import REGISTER_PAYLOAD, register
         ("username", "invalid username"),
         ("first_name", ""),
         ("last_name", "   "),
+        ("first_name", "A\x00b"),
+        ("last_name", "A\x00b"),
     ],
 )
 def test_registration_rejects_invalid_identity_fields(
@@ -50,7 +52,11 @@ def test_registration_normalizes_email_and_names(db: Session) -> None:
 
 @pytest.mark.parametrize(
     "changes",
-    [{"username": "another_user"}, {"email": "another@example.com"}],
+    [
+        {"username": "another_user"},
+        {"email": "another@example.com"},
+        {"email": "another@example.com", "username": "ExampleUser"},
+    ],
 )
 def test_registration_rejects_each_duplicate_identifier(
     client: TestClient, changes: dict
@@ -122,6 +128,7 @@ def test_profile_update_is_partial_normalized_and_persistent(
         ("username", "x" * 101),
         ("first_name", " "),
         ("last_name", "x" * 31),
+        ("last_name", "x\x00y"),
         *[(field, None) for field in ("email", "username", "first_name", "last_name")],
         ("role", "admin"),
         ("is_active", False),
@@ -146,6 +153,7 @@ def test_profile_update_rejects_invalid_or_protected_fields(
     [
         ("email", " OTHER@EXAMPLE.COM "),
         ("username", "other_user"),
+        ("username", "OTHER_USER"),
     ],
 )
 def test_profile_update_duplicate_is_atomic(
@@ -356,3 +364,51 @@ def test_account_deletion_removes_account_and_invalidates_all_sessions(
         )
         assert client.post("/api/v1/auth/refresh", headers=refresh).status_code == 401
         assert client.post("/api/v1/auth/logout", headers=access).status_code == 401
+
+
+def test_username_case_can_be_changed_by_its_owner(client: TestClient) -> None:
+    _, headers = authorized_user(client)
+    response = client.patch(
+        "/api/v1/users/me", headers=headers, json={"username": "ExampleUser"}
+    )
+    assert response.status_code == 200
+    assert response.json()["username"] == "ExampleUser"
+
+
+@pytest.mark.parametrize(
+    "changes", [{"password": "hunter2"}, {"last_name": None}, {"email": "invalid"}]
+)
+def test_validation_errors_do_not_echo_input(client: TestClient, changes: dict) -> None:
+    payload = {k: v for k, v in (REGISTER_PAYLOAD | changes).items() if v is not None}
+    response = client.post("/api/v1/users", json=payload)
+    assert response.status_code == 422
+    assert payload["password"] not in response.text
+    (error,) = response.json()["detail"]
+    assert error["loc"] == ["body", *changes]
+    assert "input" not in error
+    assert error["msg"]
+
+
+@pytest.mark.parametrize("value", ['"\\ud800"', "NaN", "Infinity"])
+@pytest.mark.parametrize("field", ["first_name", "password"])
+def test_unencodable_json_values_return_422(
+    client: TestClient, field: str, value: str
+) -> None:
+    import json
+
+    body = json.dumps(REGISTER_PAYLOAD | {field: "REPLACE"}).replace('"REPLACE"', value)
+    response = client.post(
+        "/api/v1/users", content=body, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", field]
+
+
+def test_unencodable_json_key_returns_422(client: TestClient) -> None:
+    _, headers = authorized_user(client)
+    response = client.patch(
+        "/api/v1/users/me",
+        content='{"\\ud800": 1}',
+        headers=headers | {"Content-Type": "application/json"},
+    )
+    assert response.status_code == 422

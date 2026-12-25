@@ -14,8 +14,15 @@ Username = Annotated[
         pattern=r"^[A-Za-z0-9_-]+$",
     ),
 ]
+# PostgreSQL text columns cannot store NUL characters.
 Name = Annotated[
-    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=30)
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        min_length=1,
+        max_length=30,
+        pattern=r"^[^\x00]+$",
+    ),
 ]
 Email = Annotated[EmailStr, StringConstraints(max_length=255)]
 

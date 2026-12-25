@@ -11,6 +11,7 @@ from app.api.v1.utils import authenticate_user, create_token_pair
 from app.core.security import (
     decode_token,
     get_token_user,
+    lock_user,
     oauth2_scheme,
 )
 from app.db.deps import get_db
@@ -22,7 +23,9 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 class LoginForm:
     def __init__(
         self,
-        username: Annotated[str, Form(min_length=1, max_length=255)],
+        username: Annotated[
+            str, Form(min_length=1, max_length=255, pattern=r"^[^\x00]+$")
+        ],
         password: Annotated[str, Form(min_length=8, max_length=128)],
     ) -> None:
         self.username = username
@@ -65,8 +68,10 @@ def refresh_token(
 ) -> TokenPair:
     payload = decode_token(token)
     user = get_token_user(db, payload, token_type="refresh")
+    # Build tokens first: the commit expires user, which may then be deleted.
+    tokens = create_token_pair(user)
     revoke_session(db, payload, user)
-    return create_token_pair(user)
+    return tokens
 
 
 @router.post("/logout")
@@ -99,6 +104,7 @@ def revoke_session(db: Session, payload: dict, user: User) -> None:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    lock_user(db, user)
     now = datetime.now(UTC)
     expires_at = datetime.fromtimestamp(session_exp, tz=UTC)
     db.execute(delete(TokenBlocklist).where(TokenBlocklist.expires_at <= now))

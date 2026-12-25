@@ -1,6 +1,6 @@
 import enum
 
-from sqlalchemy import CheckConstraint, Enum, String
+from sqlalchemy import CheckConstraint, Enum, Index, String, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.models.base_model import BaseModel
@@ -15,6 +15,7 @@ class User(BaseModel):
     __tablename__ = "users"
     __table_args__ = (
         CheckConstraint("username NOT LIKE '%@%'", name="ck_users_username_no_at"),
+        Index("uq_users_username_lower", text("lower(username)"), unique=True),
     )
 
     email: Mapped[str] = mapped_column(

@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -11,7 +11,7 @@ from app.api.v1.schemas import (
     UserUpdate,
 )
 from app.api.v1.utils import create_token_pair
-from app.core.security import get_current_user, hash_password
+from app.core.security import get_current_user, hash_password, lock_user
 from app.db.deps import get_db
 from app.db.models import TokenBlocklist, User, UserRole
 
@@ -31,7 +31,7 @@ def register_user(
         select(User).where(
             or_(
                 User.email == user_in.email,
-                User.username == user_in.username,
+                func.lower(User.username) == func.lower(user_in.username),
             )
         )
     )
@@ -77,13 +77,14 @@ def update_current_user(
     user_in: UserUpdate,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> User:
+) -> UserRead:
+    lock_user(db, current_user)
     changes = user_in.model_dump(exclude_unset=True)
-    identifiers = [
-        getattr(User, field) == changes[field]
-        for field in ("email", "username")
-        if field in changes
-    ]
+    identifiers = []
+    if "email" in changes:
+        identifiers.append(User.email == changes["email"])
+    if "username" in changes:
+        identifiers.append(func.lower(User.username) == func.lower(changes["username"]))
     if (
         identifiers
         and db.scalar(
@@ -98,6 +99,8 @@ def update_current_user(
 
     for field, value in changes.items():
         setattr(current_user, field, value)
+    # Read before committing: the account may be deleted once the lock is released.
+    updated_user = UserRead.model_validate(current_user)
     try:
         db.commit()
     except IntegrityError as exc:
@@ -106,8 +109,7 @@ def update_current_user(
             status_code=status.HTTP_409_CONFLICT,
             detail="Email or username already exists",
         ) from exc
-    db.refresh(current_user)
-    return current_user
+    return updated_user
 
 
 @router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
@@ -115,6 +117,7 @@ def delete_current_user(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Response:
+    lock_user(db, current_user)
     db.execute(
         delete(TokenBlocklist).where(TokenBlocklist.user_id == str(current_user.id))
     )

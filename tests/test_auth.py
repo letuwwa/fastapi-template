@@ -318,3 +318,35 @@ def test_root_response(client: TestClient) -> None:
     response = client.get("/")
     assert response.status_code == 200
     assert response.json() == {"status": "ok", "environment": "test"}
+
+
+@pytest.mark.parametrize("endpoint", ["login", "token"])
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        {"username": "a\x00", "password": "password123456"},
+        {"username": "exampleuser", "password": "hunter2"},
+    ],
+)
+def test_login_validation_rejects_without_echoing_input(
+    client: TestClient, endpoint: str, credentials: dict
+) -> None:
+    response = client.post(f"/api/v1/auth/{endpoint}", data=credentials)
+    assert response.status_code == 422
+    assert "input" not in response.json()["detail"][0]
+    assert credentials["password"] not in response.text
+
+
+@pytest.mark.parametrize(
+    "email",
+    ["u@xn--bcher-kva.example", "U@B\u00fccher.example", "jose\u0301@example.com"],
+)
+def test_login_accepts_email_as_registered(client: TestClient, email: str) -> None:
+    registered = client.post("/api/v1/users", json=REGISTER_PAYLOAD | {"email": email})
+    assert registered.status_code == 201
+    for identifier in (email, registered.json()["user"]["email"]):
+        response = client.post(
+            "/api/v1/auth/token",
+            data={"username": identifier, "password": REGISTER_PAYLOAD["password"]},
+        )
+        assert response.status_code == 200

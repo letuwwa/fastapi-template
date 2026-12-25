@@ -71,18 +71,34 @@ Run migrations:
 uv run alembic upgrade head
 ```
 
-The base migration includes the username constraint and the token blocklist
-expiry index. For databases created before the migration squash, back up the
-database and use the following upgrade path:
+The base migration `2f6c0a9d41be` includes the username constraint, the
+case-insensitive username index, and the token blocklist expiry index. Databases
+created from an earlier base cannot be upgraded automatically: Alembic reports
+that it cannot locate their revision. Back up the database and use this path:
 
-1. If the database already uses the old head `7c91e2b4a6d8`, its schema matches
-   the new base. Otherwise, use a checkout from before the squash to upgrade
-   to the old head first. This includes databases that applied the original
-   `8489b5758f6b` before the constraint and index were folded into it.
-   Rename any existing usernames containing `@` before applying the old
-   username constraint migration.
-2. From the current checkout, run `uv run alembic stamp --purge 8489b5758f6b`
-   to record the new base revision.
+1. The database must match the previous base, `8489b5758f6b`, including its
+   username constraint and expiry index. If it is at the older head
+   `7c91e2b4a6d8`, its schema already matches. Otherwise, use a checkout from
+   before the first squash to upgrade to `7c91e2b4a6d8`. This includes databases
+   that applied the original `8489b5758f6b` before the constraint and index were
+   folded into it. Rename any existing usernames containing `@` before applying
+   the old username constraint migration.
+2. Find usernames that differ only by case, and rename them:
+
+   ```sql
+   SELECT lower(username), count(*) FROM users
+   GROUP BY lower(username) HAVING count(*) > 1;
+   ```
+
+3. Add the index:
+
+   ```sql
+   CREATE UNIQUE INDEX uq_users_username_lower ON users (lower(username));
+   ```
+
+4. From the current checkout, run `uv run alembic stamp --purge 2f6c0a9d41be`
+   to record the new base revision, then `uv run alembic check` to confirm that
+   the schema matches.
 
 Downgrading to `base` drops the application tables and the `user_role` enum.
 
@@ -309,6 +325,11 @@ last_name   1-30 characters after trimming surrounding whitespace
 
 Email addresses are validated and normalized to lowercase before storage and
 login. Usernames cannot contain `@`, preventing ambiguous login identifiers.
+Usernames are unique regardless of case, but keep the case they were registered
+with, and login by username is case-sensitive. Names cannot contain NUL characters.
+
+Validation errors (`422`) omit the submitted `input` values so that passwords are
+never echoed back in responses.
 
 ## Quality
 

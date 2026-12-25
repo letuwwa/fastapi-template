@@ -2,6 +2,8 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from fastapi import HTTPException, status
+from pydantic import validate_email
+from pydantic_core import PydanticCustomError
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
@@ -27,12 +29,20 @@ def create_token_pair(user: User) -> TokenPair:
     )
 
 
+def normalize_login_email(identifier: str) -> str:
+    """Apply the normalization that EmailStr applies at registration."""
+    try:
+        return validate_email(identifier)[1].lower()
+    except PydanticCustomError:
+        return identifier.lower()
+
+
 def authenticate_user(db: Session, username: str, password: str) -> User:
     identifier = username.strip()
     user = db.scalar(
         select(User).where(
             or_(
-                User.email == identifier.lower(),
+                User.email == normalize_login_email(identifier),
                 User.username == identifier,
             )
         )

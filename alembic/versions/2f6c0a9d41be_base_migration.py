@@ -1,8 +1,8 @@
 """base migration
 
-Revision ID: 8489b5758f6b
+Revision ID: 2f6c0a9d41be
 Revises:
-Create Date: 2026-06-11 13:42:12.425809
+Create Date: 2026-12-25 12:00:00.000000
 
 """
 
@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "8489b5758f6b"
+revision: str = "2f6c0a9d41be"
 down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
@@ -50,6 +50,9 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("email"),
         sa.UniqueConstraint("username"),
+    )
+    op.create_index(
+        "uq_users_username_lower", "users", [sa.text("lower(username)")], unique=True
     )
     op.create_table(
         "token_blocklist",
@@ -95,6 +98,7 @@ def downgrade() -> None:
 
     op.drop_table("token_blocklist")
 
+    op.drop_index("uq_users_username_lower", table_name="users")
     op.drop_table("users")
     sa.Enum(name="user_role").drop(op.get_bind(), checkfirst=False)
     # ### end Alembic commands ###

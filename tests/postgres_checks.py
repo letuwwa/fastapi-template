@@ -7,20 +7,22 @@ import os
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event, current_thread
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
 from alembic.config import Config
 from fastapi import HTTPException
 from sqlalchemy import Engine, create_engine, inspect, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from alembic import command
 from app.api.v1 import auth, users
-from app.api.v1.schemas import UserRegister
+from app.api.v1.schemas import UserRegister, UserUpdate
 from app.core.security import decode_token, get_token_user
-from app.db.models import TokenBlocklist
+from app.db.models import TokenBlocklist, User
 
 
 @pytest.fixture
@@ -132,9 +134,6 @@ def test_concurrent_authentication_writes(
 def test_concurrent_profile_updates_enforce_uniqueness(
     postgres_engine: Engine, monkeypatch, field: str, value: str
 ) -> None:
-    from app.api.v1.schemas import UserUpdate
-    from app.db.models import User
-
     migrate(postgres_engine, "upgrade", "head")
     with Session(postgres_engine) as db:
         user_ids = [
@@ -181,3 +180,117 @@ def test_concurrent_profile_updates_enforce_uniqueness(
             len(db.scalars(select(User).where(getattr(User, field) == value)).all())
             == 1
         )
+
+
+def register_race_user(db: Session) -> dict:
+    return users.register_user(
+        UserRegister(
+            email="race@example.com",
+            username="raceuser",
+            first_name="Race",
+            last_name="User",
+            password="password123456",
+        ),
+        db,
+    )
+
+
+def run_account_operation(operation: str, user, tokens, db: Session):
+    if operation == "update":
+        return users.update_current_user(UserUpdate(first_name="Changed"), user, db)
+    if operation == "delete":
+        return users.delete_current_user(user, db)
+    token = tokens.refresh_token if operation == "refresh" else tokens.access_token
+    return auth.revoke_session(db, decode_token(token), user)
+
+
+@pytest.mark.parametrize("operation", ["update", "delete", "refresh", "logout"])
+def test_operation_after_account_deletion_returns_401(
+    postgres_engine: Engine, operation: str
+) -> None:
+    migrate(postgres_engine, "upgrade", "head")
+    with Session(postgres_engine) as db:
+        tokens = register_race_user(db)["tokens"]
+    with Session(postgres_engine) as db, Session(postgres_engine) as other:
+        # Authenticate first, then let another request delete the account.
+        user = get_token_user(db, decode_token(tokens.access_token), "access")
+        users.delete_current_user(other.get(User, user.id), other)
+        with pytest.raises(HTTPException) as error:
+            run_account_operation(operation, user, tokens, db)
+        assert error.value.status_code == 401
+        db.rollback()
+        assert db.scalars(select(TokenBlocklist)).all() == []
+
+
+@pytest.mark.parametrize("operation", ["update", "refresh"])
+def test_deletion_waits_for_concurrent_write(
+    postgres_engine: Engine, monkeypatch, operation: str
+) -> None:
+    migrate(postgres_engine, "upgrade", "head")
+    with Session(postgres_engine) as db:
+        tokens = register_race_user(db)["tokens"]
+    module = users if operation == "update" else auth
+    original_lock = module.lock_user
+    write_locked = Event()
+    main_thread = current_thread()
+
+    def lock_and_wait_for_deletion(db, user):
+        original_lock(db, user)
+        if current_thread() is main_thread:
+            write_locked.set()
+            # Hold the row lock until the deletion is blocked behind it.
+            deadline = monotonic() + 10
+            with postgres_engine.connect() as connection:
+                while not connection.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_locks l "
+                        "WHERE NOT l.granted AND pg_backend_pid() <> l.pid "
+                        "AND :blocker = ANY(pg_blocking_pids(l.pid))"
+                    ),
+                    {"blocker": db.scalar(text("SELECT pg_backend_pid()"))},
+                ):
+                    assert monotonic() < deadline, "deletion never blocked"
+                    sleep(0.01)
+
+    monkeypatch.setattr(module, "lock_user", lock_and_wait_for_deletion)
+
+    def delete_account():
+        assert write_locked.wait(10)
+        with Session(postgres_engine) as db:
+            user = get_token_user(db, decode_token(tokens.access_token), "access")
+            return users.delete_current_user(user, db).status_code
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        deletion = executor.submit(delete_account)
+        with Session(postgres_engine) as db:
+            if operation == "refresh":
+                assert auth.refresh_token(tokens.refresh_token, db).access_token
+            else:
+                user = get_token_user(db, decode_token(tokens.access_token), "access")
+                updated = users.update_current_user(
+                    UserUpdate(first_name="Changed"), user, db
+                )
+                assert updated.first_name == "Changed"
+        assert deletion.result(timeout=10) == 204
+    with Session(postgres_engine) as db:
+        assert db.scalars(select(User)).all() == []
+        assert db.scalars(select(TokenBlocklist)).all() == []
+
+
+def test_database_rejects_usernames_differing_only_by_case(
+    postgres_engine: Engine,
+) -> None:
+    migrate(postgres_engine, "upgrade", "head")
+    with Session(postgres_engine) as db:
+        db.add_all(
+            User(
+                email=f"{name}@example.com",
+                username=name,
+                first_name="Test",
+                last_name="User",
+                hashed_password="unused",
+            )
+            for name in ("alice", "Alice")
+        )
+        with pytest.raises(IntegrityError, match="uq_users_username_lower"):
+            db.commit()
